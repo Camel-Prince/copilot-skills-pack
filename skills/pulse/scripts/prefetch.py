@@ -1,0 +1,137 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "aiohttp",
+#     "feedparser",
+#     "requests",
+#     "readability-lxml",
+#     "markdownify",
+#     "ddgs",
+# ]
+# ///
+"""
+Pulse Prefetch — parallel data fetching for all scriptable sources.
+Outputs a single JSON blob to stdout.
+
+Usage:
+    uv run scripts/prefetch.py
+
+Single-source debugging (from pulse/):
+
+    uv run scripts/prefetch_sources/weather.py [City]
+    uv run scripts/prefetch_sources/news.py
+    uv run scripts/prefetch_sources/github.py
+    uv run scripts/prefetch_sources/producthunt.py
+    uv run scripts/prefetch_sources/podcasts.py
+    uv run scripts/prefetch_sources/search.py --pulse
+"""
+
+import asyncio
+import json
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+import aiohttp
+
+from prefetch_sources.common import TIMEOUT
+from prefetch_sources.github import fetch_github_stars, fetch_github_trending
+from prefetch_sources.news import fetch_google_news_rss
+from prefetch_sources.podcasts import fetch_podcasts
+from prefetch_sources.producthunt import fetch_producthunt
+from prefetch_sources.search import empty_pulse_searches, fetch_pulse_searches_sync
+from prefetch_sources.weather import fetch_weather
+
+
+async def main():
+    t0 = time.time()
+    errors = {}
+
+    async with aiohttp.ClientSession(timeout=TIMEOUT) as session:
+        tasks = {
+            "producthunt": fetch_producthunt(session),
+            "github_trending": fetch_github_trending(session),
+            "google_news": fetch_google_news_rss(session),
+            "podcasts": fetch_podcasts(session),
+            "weather_beijing": fetch_weather(session, "Beijing"),
+            "weather_shexian": fetch_weather(session, "Shexian"),
+            "weather_dongying": fetch_weather(session, "Dongying"),
+        }
+
+        github_token = os.environ.get("GITHUB_OAUTH_TOKEN")
+        agentara_stars_future = None
+        helixent_stars_future = None
+        if github_token:
+            agentara_stars_future = fetch_github_stars(
+                "MagicCube", "agentara", session, github_token
+            )
+            helixent_stars_future = fetch_github_stars(
+                "MagicCube", "helixent", session, github_token
+            )
+
+        loop = asyncio.get_event_loop()
+        with ThreadPoolExecutor(2) as io_executor:
+            searches_future = loop.run_in_executor(
+                io_executor, fetch_pulse_searches_sync
+            )
+
+            keys = list(tasks.keys())
+            results_list = await asyncio.gather(
+                *tasks.values(), return_exceptions=True
+            )
+            async_results = {}
+            for key, result in zip(keys, results_list):
+                if isinstance(result, Exception):
+                    async_results[key] = None
+                    errors[key] = str(result)
+                else:
+                    async_results[key] = result
+                    errors[key] = None
+
+            try:
+                pulse_searches = await searches_future
+                if isinstance(pulse_searches, Exception):
+                    errors["searches"] = str(pulse_searches)
+                    pulse_searches = empty_pulse_searches()
+                else:
+                    errors["searches"] = None
+            except Exception as e:
+                pulse_searches = empty_pulse_searches()
+                errors["searches"] = str(e)
+
+        agentara_stars = None
+        helixent_stars = None
+        if agentara_stars_future is not None and helixent_stars_future is not None:
+            try:
+                agentara_stars, helixent_stars = await asyncio.gather(
+                    agentara_stars_future,
+                    helixent_stars_future,
+                )
+            except Exception:
+                pass
+
+    output = {
+        "fetched_at": datetime.now(timezone.utc).isoformat() + "Z",
+        "duration_seconds": round(time.time() - t0, 2),
+        "producthunt": async_results.get("producthunt"),
+        "github_trending": async_results.get("github_trending"),
+        "google_news": async_results.get("google_news"),
+        "podcasts": async_results.get("podcasts"),
+        "weather": {
+            "Beijing": async_results.get("weather_beijing"),
+            "Shexian": async_results.get("weather_shexian"),
+            "Dongying": async_results.get("weather_dongying"),
+        },
+        "agentara_stars": agentara_stars,
+        "helixent_stars": helixent_stars,
+        "errors": errors,
+    }
+
+    json.dump(output, sys.stdout, ensure_ascii=False, indent=2)
+    print()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
